@@ -4,7 +4,7 @@ import SwiftUI
 import DecisionInboxCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var statusItem: NSStatusItem!
     private var popover: NSPopover!
     private var hudController: FloatingHUDController!
@@ -57,6 +57,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         popover.contentSize = NSSize(width: 432, height: 560)
         popover.behavior = .transient
         popover.animates = true
+        popover.delegate = self
         popover.contentViewController = NSHostingController(rootView: MainPopoverView(state: state))
         self.popover = popover
     }
@@ -160,6 +161,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         popover.contentViewController?.view.window?.makeKey()
+    }
+
+    func popoverWillShow(_ notification: Notification) {
+        state.setPopoverVisible(true)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        state.setPopoverVisible(false)
     }
 
     func openSettingsWindow() {

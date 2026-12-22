@@ -91,6 +91,8 @@ final class AppState: ObservableObject {
 
     private var clockTimer: Timer?
     private var hudCleanupTimer: Timer?
+    private var isPopoverVisible = false
+    private var lastBadgeState: (pending: Int, hasP0: Bool, isDND: Bool)?
     private var toastTask: Task<Void, Never>?
 
     init(store: InboxStore, settingsStore: SettingsStore = SettingsStore(), previewMode: Bool = false) {
@@ -134,7 +136,17 @@ final class AppState: ObservableObject {
         dingtalkPoller?.stop()
         scheduler?.stop()
         clockTimer?.invalidate()
+        clockTimer = nil
         hudCleanupTimer?.invalidate()
+        hudCleanupTimer = nil
+    }
+
+    func setPopoverVisible(_ visible: Bool) {
+        isPopoverVisible = visible
+        if visible {
+            nowTick = Date()
+        }
+        syncTimers()
     }
 
     private func startHTTPServer() {
@@ -228,33 +240,60 @@ final class AppState: ObservableObject {
     }
 
     private func startInternalTimers() {
-        clockTimer?.invalidate()
-        clockTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self else { return }
-                self.nowTick = Date()
-                // 若勿扰到期自动刷新状态角标
-                if let until = self.settings.dndUntil, until <= Date() {
-                    self.settings.dndUntil = nil
-                    self.saveSettings(restartServices: false)
+        syncTimers()
+    }
+
+    private func syncTimers() {
+        guard !isPreviewMode else { return }
+
+        let needsClock = isPopoverVisible || !hudEntries.isEmpty || settings.dndUntil != nil
+        if needsClock {
+            if clockTimer == nil {
+                let timer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self else { return }
+                        let now = Date()
+                        if self.isPopoverVisible || !self.hudEntries.isEmpty {
+                            self.nowTick = now
+                        }
+                        if let until = self.settings.dndUntil, until <= now {
+                            self.settings.dndUntil = nil
+                            self.saveSettings(restartServices: false)
+                        }
+                    }
                 }
-                self.pushBadge()
+                timer.tolerance = 5.0
+                clockTimer = timer
             }
+        } else {
+            clockTimer?.invalidate()
+            clockTimer = nil
         }
-        hudCleanupTimer?.invalidate()
-        hudCleanupTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                guard let self, !self.isHoveringHUD else { return }
-                let now = Date()
-                let before = self.hudEntries.count
-                self.hudEntries.removeAll { entry in
-                    guard let ttl = entry.autoDismissSeconds else { return false }
-                    return now.timeIntervalSince(entry.shownAt) >= ttl
+
+        let needsHUDCleanup = hudEntries.contains { $0.autoDismissSeconds != nil }
+        if needsHUDCleanup {
+            if hudCleanupTimer == nil {
+                let timer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+                    Task { @MainActor in
+                        guard let self, !self.isHoveringHUD else { return }
+                        let now = Date()
+                        let before = self.hudEntries.count
+                        self.hudEntries.removeAll { entry in
+                            guard let ttl = entry.autoDismissSeconds else { return false }
+                            return now.timeIntervalSince(entry.shownAt) >= ttl
+                        }
+                        if self.hudEntries.count != before {
+                            self.onHUDChanged?(self.hudEntries)
+                        }
+                        self.syncTimers()
+                    }
                 }
-                if self.hudEntries.count != before {
-                    self.onHUDChanged?(self.hudEntries)
-                }
+                timer.tolerance = 0.25
+                hudCleanupTimer = timer
             }
+        } else {
+            hudCleanupTimer?.invalidate()
+            hudCleanupTimer = nil
         }
     }
 
@@ -273,6 +312,7 @@ final class AppState: ObservableObject {
             if hudEntries.count != before {
                 onHUDChanged?(hudEntries)
             }
+            syncTimers()
             // 校正选中项
             if let current = selectedItemID, !filteredItems.contains(where: { $0.id == current }) {
                 selectedItemID = filteredItems.first?.id
@@ -286,7 +326,10 @@ final class AppState: ObservableObject {
     }
 
     func pushBadge() {
-        onBadgeChanged?(pendingCount, p0PendingCount > 0, isDNDActive)
+        let next = (pending: pendingCount, hasP0: p0PendingCount > 0, isDND: isDNDActive)
+        if let last = lastBadgeState, last == next { return }
+        lastBadgeState = next
+        onBadgeChanged?(next.pending, next.hasP0, next.isDND)
     }
 
     func refreshHookStatus() {
@@ -345,6 +388,7 @@ final class AppState: ObservableObject {
             playAlertSound(priority: item.priority)
         }
         onHUDChanged?(hudEntries)
+        syncTimers()
     }
 
     private func presentDigest(items: [DecisionItem], reason: String) {
@@ -368,6 +412,7 @@ final class AppState: ObservableObject {
             playAlertSound(priority: pseudo.priority)
         }
         onHUDChanged?(hudEntries)
+        syncTimers()
     }
 
     func dismissHUD(id: String) {
@@ -376,6 +421,7 @@ final class AppState: ObservableObject {
         if hudEntries.count != before {
             onHUDChanged?(hudEntries)
         }
+        syncTimers()
     }
 
     private func playAlertSound(priority: ItemPriority) {
@@ -617,6 +663,7 @@ final class AppState: ObservableObject {
                 scheduler?.stop()
                 scheduler?.start(interval: 15)
             }
+            syncTimers()
             pushBadge()
         } catch {
             showToast("保存设置失败：\(error.localizedDescription)")
