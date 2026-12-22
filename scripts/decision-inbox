@@ -1,0 +1,76 @@
+#!/usr/bin/env node
+const { parseArgs } = require('node:util')
+const { randomUUID } = require('node:crypto')
+
+async function main() {
+  const [command, ...args] = process.argv.slice(2)
+  const options = { json: { type: 'boolean' }, reopen: { type: 'boolean' } }
+  for (const flag of ['title','summary','source','priority','key','app','url','id','status','minutes']) {
+    options[flag] = { type: 'string' }
+  }
+  const { values: opt } = parseArgs({ args, options })
+  const base = 'http://127.0.0.1:' + (process.env.DECISION_INBOX_PORT || 47890) + '/v1/'
+  let path, body
+  switch (command) {
+    case 'health':
+      path = 'health'
+      break
+    case 'list':
+      path = 'items?' + new URLSearchParams({ status: opt.status || 'pending', source: opt.source || 'all' })
+      break
+    case 'push': {
+      const source = opt.source || 'manual'
+      const priority = opt.priority ?? 'p1'
+      if (!opt.title?.trim()) throw Error('push 需要 --title')
+      if (!['manual','webhook','agy_cli','agy_desktop'].includes(source)) throw Error('无效的 --source')
+      if (!/^p?[012]$/i.test(priority)) throw Error('无效的 --priority')
+      path = 'items'
+      body = {
+        title: opt.title, summary: opt.summary || '', source, priority: Number(priority.at(-1)),
+        dedupe_key: opt.key || source + ':' + randomUUID(), reopen_if_resolved: !!opt.reopen,
+        jump: { type: opt.app ? 'app' : opt.url ? 'url' : 'none', bundle_id: opt.app, url: opt.url }
+      }
+      break
+    }
+    case 'resolve':
+      if (!!opt.id === !!opt.key) throw Error('resolve 需要 --key 或 --id 二选一')
+      path = 'items/resolve'
+      body = { id: opt.id, dedupe_key: opt.key }
+      break
+    case 'snooze': {
+      const minutes = Number(opt.minutes ?? 15)
+      if (!opt.id || !Number.isSafeInteger(minutes) || minutes < 1) throw Error('snooze 需要 --id 和正整数分钟数')
+      path = 'items/snooze'
+      body = { id: opt.id, minutes }
+      break
+    }
+    case 'sync':
+      path = 'sync/dingtalk'
+      body = {}
+      break
+    default:
+      throw Error('用法: decision-inbox health | list | push | resolve | snooze | sync')
+  }
+
+  const request = { signal: AbortSignal.timeout(5000) }
+  if (body !== undefined) {
+    request.method = 'POST'
+    request.headers = { 'Content-Type': 'application/json' }
+    request.body = JSON.stringify(body)
+  }
+  const response = await fetch(base + path, request)
+  const result = await response.json()
+  if (!response.ok || !result.ok) throw Error(result.error || 'HTTP ' + response.status)
+  if (command === 'list' && !opt.json) {
+    for (const item of result.items) {
+      console.log([item.id, 'P' + item.priority, item.status, item.source, item.title].join('\t'))
+    }
+  } else {
+    console.log(JSON.stringify(result, null, opt.json ? 0 : 2))
+  }
+}
+
+main().catch(error => {
+  console.error('decision-inbox:', error.cause?.message || error.message)
+  process.exitCode = 1
+})
